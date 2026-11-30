@@ -3,25 +3,90 @@ import contextlib
 import io
 import logging
 import random
+import time
+from pathlib import Path
 
 from pyrogram import Client
-from pyrogram.errors import FloodWait
+from pyrogram.errors import (
+    ChannelInvalid,
+    FloodWait,
+    Forbidden,
+    InternalServerError,
+    MessageIdInvalid,
+    NotAcceptable,
+    PeerIdInvalid,
+    ServiceUnavailable,
+    Unauthorized,
+)
 
 from app import config
 
 logger = logging.getLogger("userbot_pool")
 
-_clients: list[Client] = []
+_ACCOUNT_ERRORS = (
+    OSError,
+    asyncio.TimeoutError,
+    Unauthorized,
+    Forbidden,
+    NotAcceptable,
+    InternalServerError,
+    ServiceUnavailable,
+    ChannelInvalid,
+    PeerIdInvalid,
+)
+
+_MEDIA_EXTS = (
+    ".mp3", ".m4a", ".aac", ".ogg", ".opus", ".wav", ".flac",
+    ".mp4", ".mkv", ".webm", ".mov",
+)
+
+
+class MediaNotFound(Exception):
+    pass
+
+
+class AllAccountsUnavailable(Exception):
+    pass
+
+
+class DiskError(Exception):
+    pass
+
+
+class IncompleteDownload(Exception):
+    pass
+
+
+class _Account:
+    __slots__ = ("client", "name", "flood_until", "error_until", "active")
+
+    def __init__(self, client: Client):
+        self.client = client
+        self.name = client.name
+        self.flood_until = 0.0
+        self.error_until = 0.0
+        self.active = 0
+
+    def cooldown_left(self) -> float:
+        return max(self.flood_until, self.error_until) - time.monotonic()
+
+
+_accounts: list[_Account] = []
 _op_semaphore: asyncio.Semaphore | None = None
 
-# Pyrogram's own Client absorbs any FloodWait <= this many seconds by
-# sleeping internally and retrying on the SAME account -- silently, without
-# raising, so our account-failover logic in _try_each_account never even
-# sees it. Default is 10s, long enough that one throttled account can make
-# a request look "stuck" instead of failing over to an idle account.
-# Kept as a small positive number (not 0) -- sleep_threshold=0/negative has
-# behaved inconsistently across pyrogram versions in some builds.
-SLEEP_THRESHOLD = 2
+
+async def _resolve_channel(client: Client, index: int):
+    if config.CHANNEL_USERNAME:
+        try:
+            return await client.get_chat(config.CHANNEL_USERNAME)
+        except Exception as ex:
+            logger.warning(f"Userbot {index}: username resolve failed ({ex}), trying ID.")
+
+    try:
+        return await client.get_chat(config.CHANNEL_ID)
+    except Exception as ex:
+        logger.error(f"Userbot {index}: channel peer NOT resolved ({ex}).")
+        return None
 
 
 async def start():
@@ -34,7 +99,7 @@ async def start():
             api_id=config.API_ID,
             api_hash=config.API_HASH,
             session_string=session,
-            sleep_threshold=SLEEP_THRESHOLD,
+            sleep_threshold=config.SLEEP_THRESHOLD,
         )
 
         try:
@@ -46,130 +111,213 @@ async def start():
                 await client.stop()
             continue
 
-        logger.info(f"Userbot {i} connected as @{me.username or me.id}")
+        label = f"@{me.username}" if me.username else str(me.id)
+        logger.info(f"Userbot {i} connected as {label}")
 
-        chat = None
-        if config.CHANNEL_USERNAME:
-            try:
-                chat = await client.get_chat(config.CHANNEL_USERNAME)
-            except Exception as ex:
-                logger.warning(f"Userbot {i}: username resolve failed ({ex}), trying ID.")
-
+        chat = await _resolve_channel(client, i)
         if chat is None:
-            try:
-                chat = await client.get_chat(config.CHANNEL_ID)
-            except Exception as ex:
-                logger.error(f"Userbot {i}: channel peer NOT resolved ({ex}). Downloads will fail!")
+            logger.error(f"Userbot {i}: cannot reach the channel, account left out of the pool.")
+            with contextlib.suppress(Exception):
+                await client.stop()
+            continue
 
-        if chat is not None:
+        if config.SEND_STARTUP_MESSAGE:
             try:
-                await client.send_message(chat.id, f"🤖 Assistant {i} Online - @{me.username or me.id}")
-                logger.info(f"Userbot {i}: startup message sent to {chat.title}")
+                await client.send_message(chat.id, f"Assistant {i} Online - {label}")
             except Exception as ex:
                 logger.error(f"Userbot {i}: startup message failed ({ex})")
 
-        _clients.append(client)
+        _accounts.append(_Account(client))
 
-    if not _clients:
-        raise RuntimeError("No userbot accounts could be started.")
+    if not _accounts:
+        raise RuntimeError("No userbot account could be started and reach the channel.")
 
-    logger.info(f"Userbot pool ready with {len(_clients)} account(s).")
+    logger.info(f"Userbot pool ready with {len(_accounts)} account(s).")
 
 
 async def stop():
-    for client in _clients:
+    for account in _accounts:
         with contextlib.suppress(Exception):
-            await client.stop()
+            await account.client.stop()
+    _accounts.clear()
 
 
-class AllAccountsFloodWaited(Exception):
-    pass
+def stats() -> dict:
+    return {
+        "accounts": len(_accounts),
+        "ready": sum(1 for a in _accounts if a.cooldown_left() <= 0),
+        "active_downloads": sum(a.active for a in _accounts),
+    }
 
 
-async def _try_each_account(action, action_name: str):
-    available = _clients.copy()
-    random.shuffle(available)
+def _ordered_accounts() -> list[_Account]:
+    ready = [a for a in _accounts if a.cooldown_left() <= 0]
+    ready.sort(key=lambda a: (a.active, random.random()))
+    return ready
 
-    last_wait = None
-    for client in available:
-        logger.info(f"{action_name}: trying {client.name}")
-        try:
-            result = await action(client)
-            logger.info(f"{action_name}: served by {client.name}")
-            return result
-        except FloodWait as e:
-            logger.warning(f"{action_name}: {client.name} flood-waited {e.value}s, trying next account.")
-            last_wait = e.value if last_wait is None else min(last_wait, e.value)
+
+def _shortest_cooldown() -> float | None:
+    waits = [w for w in (a.cooldown_left() for a in _accounts) if w > 0]
+    return min(waits) if waits else None
+
+
+def _mark_flood(account: _Account, ex: FloodWait):
+    seconds = int(getattr(ex, "value", 0) or 0) or 1
+    account.flood_until = max(account.flood_until, time.monotonic() + seconds)
+    logger.warning(f"{account.name} flood-waited {seconds}s, switching to another account.")
+
+
+def _mark_error(account: _Account, ex: Exception):
+    if isinstance(ex, _ACCOUNT_ERRORS):
+        account.error_until = time.monotonic() + config.ACCOUNT_ERROR_COOLDOWN
+        logger.warning(
+            f"{account.name} failed ({type(ex).__name__}: {ex}), "
+            f"skipping it for {config.ACCOUNT_ERROR_COOLDOWN}s."
+        )
+    else:
+        logger.warning(
+            f"{account.name} could not serve this request ({type(ex).__name__}: {ex}), "
+            "trying next account."
+        )
+
+
+async def _run(action, label: str):
+    for round_no in range(2):
+        async with _op_semaphore:
+            for account in _ordered_accounts():
+                if account.cooldown_left() > 0:
+                    continue
+                account.active += 1
+                try:
+                    return await action(account)
+                except (MediaNotFound, DiskError):
+                    raise
+                except FloodWait as ex:
+                    _mark_flood(account, ex)
+                except Exception as ex:
+                    _mark_error(account, ex)
+                finally:
+                    account.active -= 1
+
+        wait = _shortest_cooldown()
+        if round_no == 0 and wait is not None and wait <= config.MAX_FLOODWAIT_SECONDS:
+            logger.warning(f"{label}: no account available, waiting {wait:.0f}s then retrying once.")
+            await asyncio.sleep(wait + 0.2)
             continue
+        break
 
-    if last_wait is not None and last_wait <= config.MAX_FLOODWAIT_SECONDS:
-        logger.warning(f"{action_name}: all accounts flood-waited, sleeping {last_wait}s then retrying once.")
-        await asyncio.sleep(last_wait)
-        for client in available:
-            logger.info(f"{action_name}: retrying {client.name} after cooldown")
-            try:
-                result = await action(client)
-                logger.info(f"{action_name}: served by {client.name} (after cooldown)")
-                return result
-            except FloodWait as e:
-                logger.warning(f"{action_name}: {client.name} still flood-waited {e.value}s.")
-                continue
-
-    raise AllAccountsFloodWaited(f"All {len(_clients)} account(s) are flood-waited for {action_name}.")
+    raise AllAccountsUnavailable(f"{label}: no account could do it right now")
 
 
-async def download_from_channel(msg_id: int) -> tuple[bytes, str] | None:
-    async def action(client: Client):
-        msg = await client.get_messages(config.CHANNEL_ID, msg_id)
-        if not msg or (not msg.audio and not msg.video):
-            logger.warning(f"download_from_channel: msg_id={msg_id} not found or has no media.")
-            return None
-        media = msg.audio or msg.video
-        mime = media.mime_type or ("audio/mpeg" if msg.audio else "video/mp4")
+def _pick_media(msg):
+    if msg is None or getattr(msg, "empty", False):
+        return None
 
-        buf = await client.download_media(media.file_id, in_memory=True)
-        if buf is None:
-            logger.warning(f"download_from_channel: msg_id={msg_id} download_media returned None.")
-            return None
+    media = msg.audio or msg.video
+    if media is not None:
+        return media
 
-        result_bytes = buf.getvalue() if hasattr(buf, "getvalue") else bytes(buf)
+    doc = msg.document
+    if doc is None:
+        return None
 
-        if not result_bytes:
-            logger.warning(f"download_from_channel: msg_id={msg_id} empty bytes after extraction.")
-            return None
+    mime = (getattr(doc, "mime_type", "") or "").lower()
+    name = (getattr(doc, "file_name", "") or "").lower()
+    if mime.startswith(("audio/", "video/")) or name.endswith(_MEDIA_EXTS):
+        return doc
+    return None
 
-        logger.info(f"download_from_channel: msg_id={msg_id} downloaded {len(result_bytes)} bytes.")
-        return result_bytes, mime
 
-    async with _op_semaphore:
+def _write(handle, data: bytes):
+    try:
+        handle.write(data)
+    except OSError as ex:
+        raise DiskError(f"write failed for {handle.name}: {ex}") from ex
+
+
+def _close(handle):
+    try:
+        handle.close()
+    except OSError as ex:
+        raise DiskError(f"closing {handle.name} failed: {ex}") from ex
+
+
+def _remove(path: Path):
+    with contextlib.suppress(OSError):
+        path.unlink(missing_ok=True)
+
+
+async def _stream_to_file(client: Client, media, dest: Path) -> int:
+    try:
+        handle = open(dest, "wb")
+    except OSError as ex:
+        raise DiskError(f"cannot create {dest.name}: {ex}") from ex
+
+    written = 0
+    try:
+        async for chunk in client.stream_media(media):
+            await asyncio.to_thread(_write, handle, chunk)
+            written += len(chunk)
+        await asyncio.to_thread(_close, handle)
+    except BaseException:
+        with contextlib.suppress(OSError):
+            handle.close()
+        raise
+    return written
+
+
+async def download_from_channel(msg_id: int, dest: Path) -> int:
+    async def action(account: _Account) -> int:
         try:
-            return await _try_each_account(action, "download_from_channel")
-        except AllAccountsFloodWaited:
-            logger.error("download_from_channel: all accounts flood-waited, returning None.")
-            return None
+            msg = await account.client.get_messages(config.CHANNEL_ID, msg_id)
+        except MessageIdInvalid as ex:
+            raise MediaNotFound(f"msg_id={msg_id} is invalid") from ex
+
+        media = _pick_media(msg)
+        if media is None:
+            raise MediaNotFound(f"msg_id={msg_id} was deleted or has no audio/video")
+
+        started = time.monotonic()
+        try:
+            written = await _stream_to_file(account.client, media, dest)
+            expected = getattr(media, "file_size", 0) or 0
+            if written == 0:
+                raise IncompleteDownload("received 0 bytes")
+            if expected and written != expected:
+                raise IncompleteDownload(f"received {written} of {expected} bytes")
+        except BaseException:
+            _remove(dest)
+            raise
+
+        logger.info(
+            f"msg_id={msg_id}: downloaded {written / 1024**2:.0f}MB in "
+            f"{time.monotonic() - started:.1f}s via {account.name}"
+        )
+        return written
+
+    return await _run(action, f"download msg_id={msg_id}")
 
 
 async def upload_to_channel(file_bytes: bytes, file_name: str, video_id: str, is_video: bool) -> int | None:
-    async def action(client: Client):
+    async def action(account: _Account) -> int:
         buf = io.BytesIO(file_bytes)
         buf.name = file_name
         if is_video:
-            sent = await client.send_video(
+            sent = await account.client.send_video(
                 chat_id=config.CHANNEL_ID,
                 video=buf,
                 caption=video_id,
             )
         else:
-            sent = await client.send_audio(
+            sent = await account.client.send_audio(
                 chat_id=config.CHANNEL_ID,
                 audio=buf,
                 caption=video_id,
             )
         return sent.id
 
-    async with _op_semaphore:
-        try:
-            return await _try_each_account(action, "upload_to_channel")
-        except AllAccountsFloodWaited:
-            logger.error("upload_to_channel: all accounts flood-waited, upload skipped.")
-            return None
+    try:
+        return await _run(action, f"upload {video_id}")
+    except AllAccountsUnavailable:
+        logger.error("upload_to_channel: no account available, upload skipped.")
+        return None
