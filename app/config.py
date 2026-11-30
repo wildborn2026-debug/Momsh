@@ -103,7 +103,7 @@ FALLBACK_MIN_BYTES = _get_int("FALLBACK_MIN_BYTES", 50 * 1024)
 FALLBACK_QUEUE_MAX = _get_int("FALLBACK_QUEUE_MAX", 1000)
 FALLBACK_RETRY_COOLDOWN = _get_int("FALLBACK_RETRY_COOLDOWN", 300)
 
-SHRUTI_API_URL = _get("SHRUTI_API_URL", "https://api.shrutibots.site").rstrip("/")
+SHRUTI_API_URL = _get("SHRUTI_API_URL", "https://api.shrutibots.in").rstrip("/")
 SHRUTI_API_KEY = _get("SHRUTI_API_KEY")
 
 AUDIO_TIMEOUT = _get_int("AUDIO_TIMEOUT", 300)
